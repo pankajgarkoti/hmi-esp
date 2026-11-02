@@ -16,8 +16,10 @@ const INK: BinaryColor = BinaryColor::Off;
 const PAPER: BinaryColor = BinaryColor::On;
 pub const LEGACY_GRID_WIDTH: usize = 100;
 pub const LEGACY_GRID_HEIGHT: usize = 62;
-pub const GRID_WIDTH: usize = 200;
-pub const GRID_HEIGHT: usize = 124;
+pub const MID_GRID_WIDTH: usize = 200;
+pub const MID_GRID_HEIGHT: usize = 124;
+pub const GRID_WIDTH: usize = 400;
+pub const GRID_HEIGHT: usize = 248;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rule {
@@ -266,13 +268,17 @@ impl Automaton {
                 for &(x, y) in pattern {
                     self.set(self.width / 2 + x - 3, self.height / 2 + y - 2, 1);
                 }
-                if self.width >= GRID_WIDTH && self.height >= GRID_HEIGHT {
+                if self.width >= MID_GRID_WIDTH && self.height >= MID_GRID_HEIGHT {
                     // Four distant, quiet soups give the recognizable core room
                     // to evolve while putting the newly expanded field to use.
                     let density = (self.seed_density() * 3 / 4).max(20);
-                    for (left, top) in [(10, 10), (140, 10), (10, 80), (140, 80)] {
-                        for y in top..top + 25 {
-                            for x in left..left + 35 {
+                    let patch_width = self.width / 5;
+                    let patch_height = self.height / 5;
+                    let right = self.width - 10 - patch_width;
+                    let bottom = self.height - 10 - patch_height;
+                    for (left, top) in [(10, 10), (right, 10), (10, bottom), (right, bottom)] {
+                        for y in top..top + patch_height {
+                            for x in left..left + patch_width {
                                 let live = self.random() % 100 < density;
                                 self.set(x, y, u8::from(live));
                             }
@@ -318,7 +324,9 @@ impl Automaton {
         if self.dimensions() == (GRID_WIDTH, GRID_HEIGHT) {
             return Some(self);
         }
-        if self.dimensions() != (LEGACY_GRID_WIDTH, LEGACY_GRID_HEIGHT) {
+        if self.dimensions() != (LEGACY_GRID_WIDTH, LEGACY_GRID_HEIGHT)
+            && self.dimensions() != (MID_GRID_WIDTH, MID_GRID_HEIGHT)
+        {
             return None;
         }
         let mut expanded = Self::empty(GRID_WIDTH, GRID_HEIGHT, self.rule, self.random);
@@ -461,6 +469,8 @@ pub struct LivingDisplay {
     pub wifi_address: String,
     pub wifi_message: &'static str,
     wifi_setup_until: u64,
+    notice: String,
+    notice_until: u64,
     parked: Vec<Option<Automaton>>,
     last_tour: u64,
     last_step: u64,
@@ -491,6 +501,8 @@ impl LivingDisplay {
             wifi_address: String::new(),
             wifi_message: "WAITING FOR PHONE",
             wifi_setup_until: 0,
+            notice: String::new(),
+            notice_until: 0,
             parked: (0..16).map(|_| None).collect(),
             last_tour: 0,
             last_step: 0,
@@ -582,6 +594,13 @@ impl LivingDisplay {
     pub fn wifi_setup_expired(&self, now: u64) -> bool {
         self.wifi_setup_active && now >= self.wifi_setup_until
     }
+    pub fn settings_notice(&self, now: u64) -> Option<&str> {
+        (now < self.notice_until).then_some(self.notice.as_str())
+    }
+    fn confirm(&mut self, now: u64, message: String) {
+        self.notice = message;
+        self.notice_until = now.saturating_add(4_000);
+    }
     /// Returns true only when a persistent setting changed.
     pub fn input(&mut self, event: InputEvent, now: u64) -> bool {
         let before = self.settings;
@@ -612,24 +631,43 @@ impl LivingDisplay {
                     self.selected = 0;
                 } else if gesture == Gesture::Click {
                     self.selected = (self.selected + 1) % 8;
+                    self.notice_until = 0;
                 } else {
                     match self.selected {
                         0 => {
                             self.switch_rule(self.settings.rule.next());
+                            self.confirm(now, format!("NOW WATCHING: {}", self.settings.rule.name()));
                         }
-                        1 => self.settings.speed = (self.settings.speed + 1) % 4,
-                        2 => self.settings.microphone = (self.settings.microphone + 1) % 4,
-                        3 => self.settings.linger = (self.settings.linger + 1) % 3,
+                        1 => {
+                            self.settings.speed = (self.settings.speed + 1) % 4;
+                            self.confirm(now, format!("PACE: {} GEN / SEC", [2,4,8,16][self.settings.speed as usize]));
+                        }
+                        2 => {
+                            self.settings.microphone = (self.settings.microphone + 1) % 4;
+                            self.confirm(now, format!("MICROPHONE: {}", ["OFF","SUBTLE","RESPONSIVE","WILD"][self.settings.microphone as usize]));
+                        }
+                        3 => {
+                            self.settings.linger = (self.settings.linger + 1) % 3;
+                            self.confirm(now, format!("CLOCK GLANCE: {} SECONDS", self.settings.clock_ms()/1000));
+                        }
                         4 => {
                             self.settings.tour = (self.settings.tour + 1) % 4;
                             self.last_tour = now;
+                            self.confirm(now, format!("AUTO TOUR: {}", ["OFF","30 SECONDS","2 MINUTES","5 MINUTES"][self.settings.tour as usize]));
                         }
-                        5 => self.automaton.reseed(),
+                        5 => {
+                            self.automaton.reseed();
+                            self.confirm(now, "NEW SEED: FIELD RESET / GEN 0".into());
+                        }
                         6 => {
                             self.learn_requested = true;
                             self.settings_until = now.saturating_add(20000);
+                            self.confirm(now, "TIME CUE: LISTENING".into());
                         }
-                        _ => self.wifi_setup_requested = true,
+                        _ => {
+                            self.wifi_setup_requested = true;
+                            self.confirm(now, "WI-FI SETUP: STARTING".into());
+                        }
                     }
                 }
             }
@@ -722,14 +760,15 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
             for y in 0..GRID_HEIGHT {
                 for x in 0..GRID_WIDTH {
                     match app.automaton.cell(x, y) {
-                        1 => Rectangle::new(
-                            Point::new((x * 2) as i32, 26 + (y * 2) as i32),
-                            Size::new(2, 2),
-                        )
-                        .into_styled(PrimitiveStyle::with_fill(INK))
-                        .draw(d)?,
+                        1 => {
+                            Pixel(Point::new(x as i32, 26 + y as i32), INK).draw(d)?;
+                        }
                         2 => {
-                            Pixel(Point::new((x * 2) as i32, 26 + (y * 2) as i32), INK).draw(d)?;
+                            // At one pixel per cell a sparse checker pattern
+                            // distinguishes the fading Brain state from live.
+                            if (x + y) % 2 == 0 {
+                                Pixel(Point::new(x as i32, 26 + y as i32), INK).draw(d)?;
+                            }
                         }
                         _ => {}
                     }
@@ -852,19 +891,32 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                 text(d, &values[i], 191, y, values[i].len() <= 19)?;
             }
             rule_line(d, 256)?;
-            text(
-                d,
-                if app.selected == 0 {
-                    app.settings.rule.description()
-                } else if app.selected == 7 {
-                    app.wifi_message
-                } else {
-                    app.sound_message
-                },
-                16,
-                265,
-                false,
-            )?;
+            if let Some(notice) = app.settings_notice(now) {
+                Rectangle::new(Point::new(12, 258), Size::new(376, 22))
+                    .into_styled(PrimitiveStyle::with_fill(INK))
+                    .draw(d)?;
+                Text::with_baseline(
+                    notice,
+                    Point::new(20, 263),
+                    MonoTextStyle::new(&FONT_6X10, PAPER),
+                    Baseline::Top,
+                )
+                .draw(d)?;
+            } else {
+                text(
+                    d,
+                    if app.selected == 0 {
+                        app.settings.rule.description()
+                    } else if app.selected == 7 {
+                        app.wifi_message
+                    } else {
+                        app.sound_message
+                    },
+                    16,
+                    265,
+                    false,
+                )?;
+            }
             text(
                 d,
                 &format!("KEY: BACK    {}", app.sd_status),

@@ -287,7 +287,7 @@ fn a_sound_cue_cannot_interrupt_settings_navigation() {
 
 #[test]
 fn expands_legacy_worlds_without_losing_their_cells_or_generation() {
-    assert_eq!((GRID_WIDTH, GRID_HEIGHT), (200, 124));
+    assert_eq!((GRID_WIDTH, GRID_HEIGHT), (400, 248));
     for rule in Rule::ALL {
         let mut legacy = Automaton::empty(100, 62, rule, 17);
         legacy.generation = 4_321;
@@ -308,14 +308,14 @@ fn expands_legacy_worlds_without_losing_their_cells_or_generation() {
             "{}",
             rule.name()
         );
-        assert_eq!(app.automaton.dimensions(), (200, 124));
+        assert_eq!(app.automaton.dimensions(), (400, 248));
         assert_eq!(app.automaton.generation, 4_321);
-        assert_eq!(app.automaton.cell(50, 31), 1);
+        assert_eq!(app.automaton.cell(150, 93), 1);
         assert_eq!(
-            app.automaton.cell(149, 92),
+            app.automaton.cell(249, 154),
             if rule == Rule::Brain { 2 } else { 1 }
         );
-        assert_eq!(app.automaton.cell(97, 58), 1);
+        assert_eq!(app.automaton.cell(197, 120), 1);
         assert!(
             app.automaton.population() > legacy.population(),
             "the newly available area should be alive too"
@@ -352,16 +352,14 @@ fn landscape_renders_the_far_corner_of_the_expanded_world() {
         }
     }
     let mut app = LivingDisplay::new(Settings::default(), 42);
-    app.automaton.set(199, 123, 1);
+    app.automaton = Automaton::empty(GRID_WIDTH, GRID_HEIGHT, Rule::Life, 42);
+    app.automaton.set(399, 247, 1);
     let mut canvas = Canvas {
         pixels: vec![BinaryColor::On; 400 * 300],
     };
     hmi_core::living::render(&mut canvas, &app, &hmi_core::DashboardState::default(), 0).unwrap();
-    for y in [272, 273] {
-        for x in [398, 399] {
-            assert_eq!(canvas.pixels[y * 400 + x], BinaryColor::Off);
-        }
-    }
+    assert_eq!(canvas.pixels[273 * 400 + 399], BinaryColor::Off);
+    assert_eq!(canvas.pixels[273 * 400 + 398], BinaryColor::On);
     assert_eq!(canvas.pixels[274 * 400 + 399], BinaryColor::On);
 }
 
@@ -372,9 +370,9 @@ fn sparse_methuselah_seed_also_uses_the_new_outer_territory() {
     assert_eq!(a.cell(GRID_WIDTH / 2 - 2, GRID_HEIGHT / 2 - 2), 1);
     let quadrants = [
         (10..45, 10..35),
-        (140..175, 10..35),
-        (10..45, 80..110),
-        (140..175, 80..110),
+        (340..375, 10..35),
+        (10..45, 204..234),
+        (340..375, 204..234),
     ];
     for (xs, ys) in quadrants {
         assert!(
@@ -383,4 +381,39 @@ fn sparse_methuselah_seed_also_uses_the_new_outer_territory() {
             "new seed should have life beyond its center"
         );
     }
+}
+
+#[test]
+fn previous_two_pixel_world_expands_into_single_pixel_grid() {
+    let mut old = Automaton::empty(200, 124, Rule::Brain, 11);
+    old.generation = 780;
+    old.set(0, 0, 1);
+    old.set(199, 123, 2);
+    let mut app = LivingDisplay::new(Settings { rule: Rule::Brain, ..Settings::default() }, 19);
+    assert!(app.restore_world(Automaton::restore(&old.snapshot()).unwrap()));
+    assert_eq!(app.automaton.dimensions(), (400, 248));
+    assert_eq!(app.automaton.generation, 780);
+    assert_eq!(app.automaton.cell(100, 62), 1);
+    assert_eq!(app.automaton.cell(299, 185), 2);
+    assert_eq!(Automaton::restore(&app.automaton.snapshot()).unwrap().dimensions(), (400, 248));
+}
+
+#[test]
+fn reseed_and_other_settings_actions_confirm_what_changed() {
+    let mut app = LivingDisplay::new(Settings::default(), 19);
+    app.advance(250);
+    app.input(event(Button::Boot, Gesture::Click), 300);
+    app.input(event(Button::Boot, Gesture::LongPress), 400);
+    assert!(app.settings_notice(400).unwrap().contains("HIGHLIFE"));
+    for row in 1..=5 {
+        app.input(event(Button::Boot, Gesture::Click), 400 + row * 100);
+        app.input(event(Button::Boot, Gesture::LongPress), 450 + row * 100);
+        assert!(app.settings_notice(450 + row * 100).is_some(), "row {row}");
+    }
+    assert_eq!(app.automaton.generation, 0);
+    let notice = app.settings_notice(950).unwrap();
+    assert!(notice.contains("NEW SEED"));
+    assert!(notice.contains("GEN 0"));
+    assert_eq!(app.settings_notice(5_000), None);
+    assert_eq!(app.surface(5_000), Surface::Settings);
 }

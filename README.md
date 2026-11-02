@@ -8,9 +8,10 @@ and a brief network-synchronized clock glance. It uses small local acoustic
 fingerprints for the sound of **"time"** and a transient detector for **finger snaps**;
 there is no speech-to-text engine, neural speech model, or cloud audio service.
 
-The living field has **200 × 124 cells** (2 × 2 display pixels per cell),
-four times the earlier cell count. Existing smaller SD worlds are expanded
-automatically, retaining their patterns and generation numbers.
+The living field now has **400 × 248 cells** (one display pixel per cell):
+four times the preceding 200 × 124 cell count and sixteen times the original.
+Existing smaller SD worlds expand automatically, retaining their patterns
+and generation numbers; older versions remain archived on the card.
 
 - **KEY click:** clock for five seconds (simulation continues); click again to return.
 - **BOOT click:** Settings / next row. **BOOT hold:** change selected value.

@@ -73,3 +73,30 @@ fn legacy_snapshot_loads_and_backup_survives_first_expansion_save() {
     assert_eq!(store.load(Rule::Life).unwrap().snapshot(), old);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn two_pixel_snapshot_is_archived_when_single_pixel_snapshot_replaces_it() {
+    let root = std::env::temp_dir().join(format!(
+        "living-intermediate-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let store = WorldStore::new(&root);
+    let mut before = Automaton::empty(200, 124, Rule::HighLife, 20);
+    before.generation = 900;
+    before.set(1, 1, 1);
+    let previous = before.snapshot();
+    store.save(Rule::HighLife, &previous).unwrap();
+    let mut app = hmi_core::living::LivingDisplay::new(
+        hmi_core::living::Settings { rule: Rule::HighLife, ..Default::default() }, 22);
+    assert!(app.restore_world(store.load(Rule::HighLife).unwrap()));
+    assert_eq!(app.automaton.dimensions(), (400, 248));
+    store.save(Rule::HighLife, &app.automaton.snapshot()).unwrap();
+    assert_eq!(fs::read(root.join("mid-01.bin")).unwrap(), previous);
+    app.automaton.step();
+    store.save(Rule::HighLife, &app.automaton.snapshot()).unwrap();
+    assert_eq!(fs::read(root.join("mid-01.bin")).unwrap(), previous);
+    fs::write(root.join("world-01.bin"), b"bad").unwrap();
+    fs::write(root.join("world-01.bak"), b"bad").unwrap();
+    assert_eq!(store.load(Rule::HighLife).unwrap().snapshot(), previous);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -692,7 +692,10 @@ mod firmware {
                 previous_surface = surface;
             }
             if now_ms.saturating_sub(last_checkpoint) >= 30_000 {
-                pending_worlds = u16::MAX;
+                // Inactive worlds haven't advanced. Their earlier snapshots can
+                // migrate again on reboot; writing all sixteen at once stalls
+                // SD service and briefly slows the living display.
+                pending_worlds |= 1 << living.settings.rule as u8;
                 last_checkpoint = now_ms;
             }
             if let Some(writer) = world_writer.as_ref() {

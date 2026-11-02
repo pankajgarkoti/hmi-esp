@@ -10,16 +10,23 @@ glances. User-authorized scope includes implementation, physical-board flashing,
 and publishing source to the fork. The user requested a bounded, interesting
 result rather than indefinite feature expansion.
 
-The simulation grid is **200 × 124 cells** inside the 400 × 300 landscape
-interface, with two display pixels per cell. This has four times the cells
-of the original 100 × 62 grid. On first boot after upgrading, checksummed old
-worlds are centered in the larger grid; their cells and generation counters
-are kept, and the outer area gets a sparse, deterministic starting pattern.
-The first new SD save keeps the preceding snapshot both as a recovery copy
-and as a permanent `old-XX.bin` file for a possible rollback. Later
-saves rotate only the normal `.bin`/`.bak` pair. If both current snapshots are
-corrupt, startup falls back to that older archive. Existing Wi-Fi profiles and
-device settings are unaffected by the grid migration.
+The simulation grid is **400 × 248 cells** inside the 400 × 300 landscape
+interface: the largest square-cell grid at the panel's native one-pixel pitch
+without drawing over the header or footer. It has four times the cells of the
+previous 200 × 124 grid and sixteen times the original 100 × 62 grid. Live
+cells use one black pixel; Brian's Brain fading cells use a checker pattern.
+Individual cells are fine-grained, but clusters and moving patterns remain
+legible; four larger satellite soups make fresh patterned seeds use the area.
+
+On first boot after upgrading, checksummed 100 × 62 or 200 × 124 worlds are
+centered in the larger grid; their cells and generation counters are kept,
+and new outer territory gets a sparse deterministic seed. The first new SD
+save keeps the previous 100 × 62 snapshot as `old-XX.bin` and the 200 × 124
+snapshot as `mid-XX.bin` for possible rollback. Later saves rotate only the
+normal `world-XX.bin`/`.bak` pair. If both current files become corrupt, the
+most recent older archive is used. Inactive worlds need no rewrite until
+selected; only the running world checkpoints every 30 seconds. Existing
+Wi-Fi profiles and device settings are unaffected by grid migration.
 
 ## Controls and defaults
 

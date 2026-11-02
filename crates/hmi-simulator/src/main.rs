@@ -59,7 +59,7 @@ fn main() -> anyhow::Result<()> {
             if requested_page == "clock" {
                 app.show_clock(10000);
             }
-            if requested_page == "settings" {
+            if requested_page == "settings" || requested_page == "reseed" {
                 app.input(
                     hmi_core::InputEvent {
                         button: hmi_core::Button::Boot,
@@ -68,12 +68,34 @@ fn main() -> anyhow::Result<()> {
                     },
                     10000,
                 );
+                if requested_page == "reseed" {
+                    for i in 1..=5 {
+                        app.input(
+                            hmi_core::InputEvent {
+                                button: hmi_core::Button::Boot,
+                                gesture: hmi_core::Gesture::Click,
+                                held_ms: 50,
+                            },
+                            10000 + i * 100,
+                        );
+                    }
+                    app.input(
+                        hmi_core::InputEvent {
+                            button: hmi_core::Button::Boot,
+                            gesture: hmi_core::Gesture::LongPress,
+                            held_ms: 700,
+                        },
+                        10600,
+                    );
+                }
             }
             if requested_page == "wifi" {
                 app.begin_wifi_setup(10000, "Living-RLCD", "EXAMPLEPASS12", "192.168.71.1");
             }
             let mut display = SimulatorDisplay::<BinaryColor>::new(Size::new(400, 300));
-            living::render(&mut display, &app, &state, 10000).expect("infallible living display");
+            let render_at = if requested_page == "reseed" { 10600 } else { 10000 };
+            living::render(&mut display, &app, &state, render_at)
+                .expect("infallible living display");
             display.to_rgb_output_image(&settings).save_png(&output)?;
         }
         "touch349-v2" => {

@@ -584,8 +584,8 @@ pub struct LivingDisplay {
     pub wifi_address: String,
     pub wifi_message: &'static str,
     wifi_setup_until: u64,
-    /// Radio view deadline; while in the future the scanner is live.
-    pub radio_until: u64,
+    /// Radio view stays open until KEY returns (no timeout).
+    pub radio_open: bool,
     pub radio: crate::radio::RadioSnapshot,
     parked: Vec<Option<Automaton>>,
     last_tour: u64,
@@ -621,7 +621,7 @@ impl LivingDisplay {
             wifi_address: String::new(),
             wifi_message: "WAITING FOR PHONE",
             wifi_setup_until: 0,
-            radio_until: 0,
+            radio_open: false,
             radio: crate::radio::RadioSnapshot::default(),
             parked: (0..16).map(|_| None).collect(),
             last_tour: 0,
@@ -686,7 +686,7 @@ impl LivingDisplay {
         [1, 2, 4, 8, 16][self.settings.speed.min(4) as usize]
     }
     pub fn surface(&self, now: u64) -> Surface {
-        if now < self.radio_until {
+        if self.radio_open {
             Surface::Radio
         } else if self.wifi_setup_active && now < self.wifi_setup_until {
             Surface::WifiSetup
@@ -771,7 +771,7 @@ impl LivingDisplay {
             }
             (Button::Key, Gesture::Click) => {
                 if self.surface(now) == Surface::Radio {
-                    self.radio_until = 0;
+                    self.radio_open = false;
                     self.settings_until = 0;
                     self.clock_until = 0;
                     self.next_auto_clock = now.saturating_add(5_000);
@@ -787,6 +787,8 @@ impl LivingDisplay {
                 }
             }
             (Button::Boot, gesture) => {
+                // BOOT always leaves the radio view for the menu.
+                self.radio_open = false;
                 let was_settings = self.surface(now) == Surface::Settings;
                 self.clock_until = 0;
                 self.pinned = false;
@@ -836,10 +838,10 @@ impl LivingDisplay {
                             self.last_step = now;
                         }
                         10 => {
-                            // Open the radio view for 60 s. Firmware sees the
-                            // surface change, wakes the modem and starts the
-                            // scanner + VLF detector.
-                            self.radio_until = now.saturating_add(60_000);
+                            // Open the radio view and keep it open. Only KEY
+                            // closes it. Firmware sees the surface change,
+                            // wakes the modem and starts the scanner + VLF.
+                            self.radio_open = true;
                             self.settings_until = 0;
                             self.clock_until = 0;
                         }
@@ -1108,7 +1110,7 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                 "HOLD TO SET UP".into(),
                 format!("{} PX CELLS", app.settings.cell_px()),
                 app.settings.wifi_sync_label().into(),
-                if now < app.radio_until { "OPEN / LIVE".into() } else { "HOLD TO OPEN".into() },
+                if app.radio_open { "OPEN / LIVE".into() } else { "HOLD TO OPEN".into() },
             ];
             for (i, label) in [
                 "AUTOMATON",

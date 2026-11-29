@@ -675,3 +675,33 @@ fn sparse_methuselah_seed_also_uses_the_new_outer_territory() {
         );
     }
 }
+
+#[test]
+fn radio_view_stays_open_until_key_returns() {
+    let mut app = LivingDisplay::new(Settings::default(), 1);
+    let t0 = 1_000;
+    // Open via Settings -> RADIO hold.
+    let _ = app.input(
+        InputEvent { button: Button::Boot, gesture: Gesture::Click, held_ms: 0 },
+        t0,
+    );
+    for _ in 0..10 {
+        let _ = app.input(
+            InputEvent { button: Button::Boot, gesture: Gesture::Click, held_ms: 0 },
+            t0 + 1,
+        );
+    }
+    let _ = app.input(
+        InputEvent { button: Button::Boot, gesture: Gesture::LongPress, held_ms: 700 },
+        t0 + 2,
+    );
+    assert_eq!(app.surface(t0 + 2), Surface::Radio);
+    // Well past the old 60 s deadline it must still be open.
+    assert_eq!(app.surface(t0 + 200_000), Surface::Radio);
+    // KEY returns to Life; BOOT also leaves for Settings.
+    let _ = app.input(
+        InputEvent { button: Button::Key, gesture: Gesture::Click, held_ms: 0 },
+        t0 + 200_000,
+    );
+    assert_ne!(app.surface(t0 + 200_001), Surface::Radio);
+}

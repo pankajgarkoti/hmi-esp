@@ -424,15 +424,12 @@ int hmi_radio_start(const hmi_radio_vlf_config_t *vlf_cfg,
     s_user_ctx = ctx;
     hmi_radio_vlf_init(&s_vlf, vlf_cfg, vlf_bridge_cb, NULL);
     s_running = true;
-    if (xTaskCreatePinnedToCore(vlf_task_main, "hmi_radio_vlf",
-                                HMI_RADIO_VLF_STACK, NULL,
-                                HMI_RADIO_VLF_PRIO, &s_vlf_task, 1) != pdPASS) {
-        s_running = false;
-        return -1;
-    }
+    /* Do NOT start the VLF ADC task at boot: hmi_board already samples the
+     * battery on ADC1 and concurrent oneshot reads corrupt the driver. The
+     * long wire is a separate, later feature. Wi-Fi scan only. */
     xTaskCreatePinnedToCore(scan_task_main, "hmi_radio_scan",
                             8192, NULL, 4, &s_scan_task, 1);
-    ESP_LOGI(TAG, "started (ADC1_CH1 GPIO2, scan agg channels 1-13)");
+    ESP_LOGI(TAG, "started (Wi-Fi scan agg channels 1-13; VLF off)");
     return 0;
 }
 

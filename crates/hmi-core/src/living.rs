@@ -565,6 +565,7 @@ pub enum Surface {
     Clock,
     Settings,
     WifiSetup,
+    Radio,
 }
 
 pub struct LivingDisplay {
@@ -583,6 +584,9 @@ pub struct LivingDisplay {
     pub wifi_address: String,
     pub wifi_message: &'static str,
     wifi_setup_until: u64,
+    /// Radio view deadline; while in the future the scanner is live.
+    pub radio_until: u64,
+    pub radio: crate::radio::RadioSnapshot,
     parked: Vec<Option<Automaton>>,
     last_tour: u64,
     last_step: u64,
@@ -617,6 +621,8 @@ impl LivingDisplay {
             wifi_address: String::new(),
             wifi_message: "WAITING FOR PHONE",
             wifi_setup_until: 0,
+            radio_until: 0,
+            radio: crate::radio::RadioSnapshot::default(),
             parked: (0..16).map(|_| None).collect(),
             last_tour: 0,
             last_step: 0,
@@ -680,7 +686,9 @@ impl LivingDisplay {
         [1, 2, 4, 8, 16][self.settings.speed.min(4) as usize]
     }
     pub fn surface(&self, now: u64) -> Surface {
-        if self.wifi_setup_active && now < self.wifi_setup_until {
+        if now < self.radio_until {
+            Surface::Radio
+        } else if self.wifi_setup_active && now < self.wifi_setup_until {
             Surface::WifiSetup
         } else if self.pinned {
             if self.pinned_clock {
@@ -762,6 +770,13 @@ impl LivingDisplay {
                 }
             }
             (Button::Key, Gesture::Click) => {
+                if self.surface(now) == Surface::Radio {
+                    self.radio_until = 0;
+                    self.settings_until = 0;
+                    self.clock_until = 0;
+                    self.next_auto_clock = now.saturating_add(5_000);
+                    return false;
+                }
                 if self.pinned {
                     // Pinned mode survives clicks; only long-press unpins.
                 } else if self.surface(now) != Surface::Life {
@@ -780,7 +795,7 @@ impl LivingDisplay {
                 if !was_settings {
                     self.selected = 0;
                 } else if gesture == Gesture::Click {
-                    self.selected = (self.selected + 1) % 10;
+                    self.selected = (self.selected + 1) % 11;
                 } else {
                     match self.selected {
                         0 => {
@@ -819,6 +834,14 @@ impl LivingDisplay {
                             a.reseed();
                             self.automaton = a;
                             self.last_step = now;
+                        }
+                        10 => {
+                            // Open the radio view for 60 s. Firmware sees the
+                            // surface change, wakes the modem and starts the
+                            // scanner + VLF detector.
+                            self.radio_until = now.saturating_add(60_000);
+                            self.settings_until = 0;
+                            self.clock_until = 0;
                         }
                         _ => {
                             // Modem re-sync interval: OFF -> 30 MIN -> 2 HOURS
@@ -1063,6 +1086,13 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                 .into_styled(PrimitiveStyle::with_fill(INK))
                 .draw(d)?;
         }
+        Surface::Radio => {
+            crate::radio::render(
+                d,
+                &app.radio,
+                state.wifi.health == Health::Ok,
+            )?;
+        }
         Surface::Settings => {
             text(d, "SETTINGS", 16, 13, true)?;
             text(d, "BOOT NEXT / HOLD CHANGE", 250, 17, false)?;
@@ -1078,6 +1108,7 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                 "HOLD TO SET UP".into(),
                 format!("{} PX CELLS", app.settings.cell_px()),
                 app.settings.wifi_sync_label().into(),
+                if now < app.radio_until { "OPEN / LIVE".into() } else { "HOLD TO OPEN".into() },
             ];
             for (i, label) in [
                 "AUTOMATON",
@@ -1090,11 +1121,12 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                 "WI-FI SETUP",
                 "GRID SIZE",
                 "WI-FI SYNC",
+                "RADIO (WL)",
             ]
             .iter()
             .enumerate()
             {
-                let y = 45 + i as i32 * 21;
+                let y = 45 + i as i32 * 19;
                 if i == app.selected {
                     Rectangle::new(Point::new(10, y - 3), Size::new(380, 20))
                         .into_styled(PrimitiveStyle::with_stroke(INK, 1))
@@ -1117,6 +1149,8 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                     "Denser or sparser field; reseed"
                 } else if app.selected == 9 {
                     "Modem sleeps between re-syncs"
+                } else if app.selected == 10 {
+                    "Wi-Fi scan + GPIO2 long wire"
                 } else {
                     app.sound_message
                 },

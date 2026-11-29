@@ -86,6 +86,37 @@ mod firmware {
             second: *mut u8,
         ) -> i32;
         fn hmi_board_poll_command() -> i32;
+        fn hmi_radio_start(
+            cfg: *const HmiRadioVlfConfig,
+            cb: Option<unsafe extern "C" fn(u64, f32, *mut core::ffi::c_void)>,
+            ctx: *mut core::ffi::c_void,
+        ) -> i32;
+        fn hmi_radio_stop();
+        fn hmi_radio_running() -> bool;
+        fn hmi_radio_ring_latest(out: *mut HmiRadioSnapshot) -> bool;
+        fn hmi_radio_scan_enable(enable: bool);
+        fn hmi_radio_sferic_count() -> u32;
+    }
+
+    #[repr(C)]
+    pub struct HmiRadioChan {
+        pub count: u8,
+        pub best_rssi: i8,
+    }
+    #[repr(C)]
+    pub struct HmiRadioSnapshot {
+        pub ch: [HmiRadioChan; 14], // 1..13 in use
+        pub total_aps: u32,
+        pub sferics: u32,
+        pub seq: u64,
+    }
+    #[repr(C)]
+    pub struct HmiRadioVlfConfig {
+        pub sample_rate_hz: f32,
+        pub hp_cutoff_hz: f32,
+        pub env_tau_s: f32,
+        pub thresh_k: f32,
+        pub refractory_ms: u32,
     }
 
     const WIFI_SSID: &str = env!("HMI_WIFI_SSID", "set WIFI_SSID in the ignored .env.local");
@@ -205,6 +236,14 @@ mod firmware {
         }
 
         let board_ready = unsafe { hmi_board_init() };
+        if unsafe {
+            hmi_radio_start(core::ptr::null(), None, core::ptr::null_mut())
+        } != 0
+        {
+            warn!("radio component failed to start");
+        } else {
+            info!("radio ready: Wi-Fi scan + ADC1_CH1 long wire");
+        }
         living.voice_ready = board_ready & HMI_BOARD_AUDIO_READY != 0;
         if !living.voice_ready {
             living.sound_message = "MIC UNAVAILABLE / KEY SHOWS TIME";
@@ -305,6 +344,7 @@ mod firmware {
         let mut last_audio_event = 0;
         let mut last_audio_history = 0;
         let mut last_clock = 0;
+        let mut last_radio = 0;
         let mut last_runtime_event = 0;
         let mut last_wifi_retry = 0;
         let mut loop_counter = 0u32;
@@ -329,6 +369,7 @@ mod firmware {
         loop {
             let loop_started = Instant::now();
             let now_ms = boot.elapsed().as_millis() as u64;
+            let radio_active = living.surface(now_ms) == living::Surface::Radio;
             state.runtime.uptime_ms = now_ms;
             state.environment.sample_age_ms = now_ms.saturating_sub(last_env_success);
 
@@ -659,6 +700,7 @@ mod firmware {
                 if state.clock.health == Health::Ok
                     && (!synced_once || wake_wait_sync)
                     && !wifi_busy
+                    && !radio_active
                     && modem_cycle.note_synced(now_ms, living.settings)
                 {
                     synced_once = true;
@@ -695,6 +737,25 @@ mod firmware {
                     };
                 }
             }
+            if now_ms.saturating_sub(last_radio) >= 500 {
+                last_radio = now_ms;
+                unsafe {
+                    hmi_radio_scan_enable(radio_active);
+                    let mut raw: HmiRadioSnapshot = core::mem::zeroed();
+                    if hmi_radio_ring_latest(&mut raw) {
+                        let mut ch = [(0u8, -127i8); 14];
+                        for i in 0..14 {
+                            ch[i] = (raw.ch[i].count, raw.ch[i].best_rssi);
+                        }
+                        living.radio = hmi_core::radio::RadioSnapshot::from_abi(
+                            &ch,
+                            raw.total_aps,
+                            hmi_radio_sferic_count(),
+                            raw.seq,
+                        );
+                    }
+                }
+            }
             if now_ms.saturating_sub(last_env_attempt) >= ENV_MS {
                 last_env_attempt = now_ms;
                 if sample_environment(&mut state, now_ms) {
@@ -708,6 +769,18 @@ mod firmware {
             if now_ms.saturating_sub(last_storage) >= STORAGE_MS {
                 last_storage = now_ms;
                 sample_storage(&mut state, now_ms);
+            }
+            if radio_active && !modem_cycle.modem_on && !living.wifi_setup_active {
+                if let Some(station) = wifi.as_mut() {
+                    match station.start().and_then(|()| station.connect()) {
+                        Ok(()) => {
+                            last_wifi_retry = now_ms;
+                            wake_wait_sync = true;
+                            state.record(now_ms, "WIFI", "modem woken for radio view");
+                        }
+                        Err(err) => warn!("radio modem wake failed: {err:#}"),
+                    }
+                }
             }
             if !living.wifi_setup_active && modem_cycle.wake_due(now_ms, living.settings)
             {

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod living;
+pub mod radio;
 pub mod sounds;
 pub mod usb_commands;
 pub mod wifi_setup;

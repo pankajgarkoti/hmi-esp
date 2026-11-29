@@ -10,3 +10,4 @@
 /artifacts/*.log
 /components_*.lock
 /sdkconfig*
+firmware-backups/

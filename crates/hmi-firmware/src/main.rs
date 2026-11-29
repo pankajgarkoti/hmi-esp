@@ -13,6 +13,8 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "espidf")]
 mod wifi_portal;
 #[cfg(target_os = "espidf")]
+mod status_server;
+#[cfg(target_os = "espidf")]
 mod world_store;
 
 #[cfg(target_os = "espidf")]
@@ -26,7 +28,7 @@ mod firmware {
         string::String,
         sync::{
             atomic::{AtomicU8, Ordering},
-            mpsc, Arc,
+            mpsc, Arc, Mutex,
         },
         thread,
         time::{Duration, Instant},
@@ -34,6 +36,7 @@ mod firmware {
     };
 
     use crate::wifi_portal::Portal;
+    use crate::status_server::{StatusServer, StatusSnapshot};
     use crate::world_store::WorldStore;
     use anyhow::{anyhow, Context};
     use embedded_svc::wifi::{
@@ -52,7 +55,7 @@ mod firmware {
         nvs::{EspDefaultNvsPartition, EspNvs},
         wifi::EspWifi,
     };
-    use hmi_core::living::{self, LivingDisplay, Rule, Settings};
+    use hmi_core::living::{self, LivingDisplay, ModemCycle, Rule, Settings};
     use hmi_core::sounds::{Cue, SoundDetector};
     use hmi_core::usb_commands::{Command, UsbCommands};
     use hmi_core::wifi_setup::{Credentials, Profiles};
@@ -267,6 +270,16 @@ mod firmware {
         if unsafe { hmi_board_time_init(timezone.as_ptr()) } != 0 {
             warn!("network time initialization failed");
         }
+        // Live power/env polling for the orchestrator (port 8080; the setup
+        // portal keeps port 80). Reachable only while the modem is powered.
+        let status_shared = Arc::new(Mutex::new(StatusSnapshot::default()));
+        let _status_server = match StatusServer::start(status_shared.clone()) {
+            Ok(server) => Some(server),
+            Err(err) => {
+                warn!("status endpoint unavailable: {err:#}");
+                None
+            }
+        };
         // Reserve radio/DMA allocations before loading all sixteen worlds. Those
         // buffers otherwise compete with Wi-Fi for scarce internal RAM at boot.
         if board_ready & HMI_BOARD_SD_READY != 0 {
@@ -307,6 +320,11 @@ mod firmware {
         let mut submitted_wifi: Option<(Credentials, u64)> = None;
         let mut pending_wifi: Option<(Credentials, u64)> = None;
         let mut wifi_join_retry_at = 0u64;
+        // Wi-Fi cycling: the automaton needs no radio, so the modem powers
+        // down after time sync and wakes on the menu interval to re-sync.
+        let mut modem_cycle = ModemCycle::new();
+        let mut synced_once = false;
+        let mut wake_wait_sync = false;
 
         loop {
             let loop_started = Instant::now();
@@ -378,6 +396,12 @@ mod firmware {
                 if wifi_preferences.is_none() {
                     living.wifi_message = "SETUP STORAGE UNAVAILABLE";
                 } else if let Some(station) = wifi.as_mut() {
+                    // Setup needs the radio even mid-cycle: wake the modem first.
+                    if !modem_cycle.modem_on && station.start().is_ok() {
+                        modem_cycle.modem_on = true;
+                        last_wifi_retry = now_ms;
+                        state.record(now_ms, "WIFI", "modem woken for setup");
+                    }
                     let code = format!(
                         "{:06X}{:06X}",
                         unsafe { esp_idf_sys::esp_random() } & 0xffffff,
@@ -626,6 +650,50 @@ mod firmware {
             if now_ms.saturating_sub(last_clock) >= 1_000 {
                 last_clock = now_ms;
                 sample_clock(&mut state, now_ms);
+                // First sync (or the re-sync after a cycle wake) with the
+                // radio otherwise idle: power the modem down until the next
+                // configured interval. OFF keeps it on.
+                let wifi_busy = living.wifi_setup_active
+                    || submitted_wifi.is_some()
+                    || pending_wifi.is_some();
+                if state.clock.health == Health::Ok
+                    && (!synced_once || wake_wait_sync)
+                    && !wifi_busy
+                    && modem_cycle.note_synced(now_ms, living.settings)
+                {
+                    synced_once = true;
+                    wake_wait_sync = false;
+                    match wifi.as_mut() {
+                        Some(station) => match station.stop() {
+                            Ok(()) => {
+                                state.wifi.health = Health::Stale;
+                                state.record(
+                                    now_ms,
+                                    "WIFI",
+                                    "time synced; modem down until next cycle",
+                                );
+                            }
+                            Err(err) => {
+                                warn!("modem power-down failed: {err:#}");
+                                modem_cycle.modem_on = true;
+                            }
+                        },
+                        None => modem_cycle.modem_on = true,
+                    }
+                }
+                if let Ok(mut snapshot) = status_shared.lock() {
+                    *snapshot = StatusSnapshot {
+                        battery_pct: state.battery.percent,
+                        battery_mv: state.battery.millivolts,
+                        temp_centi_c: state.environment.temperature_centi_c,
+                        rh_centi_pct: state.environment.humidity_centi_pct,
+                        env_ok: state.environment.health == Health::Ok,
+                        wifi_on: modem_cycle.modem_on
+                            && state.wifi.health == Health::Ok,
+                        pinned: living.pinned(),
+                        pace: living.pace_gens_per_sec(),
+                    };
+                }
             }
             if now_ms.saturating_sub(last_env_attempt) >= ENV_MS {
                 last_env_attempt = now_ms;
@@ -641,7 +709,23 @@ mod firmware {
                 last_storage = now_ms;
                 sample_storage(&mut state, now_ms);
             }
-            if !living.wifi_setup_active {
+            if !living.wifi_setup_active && modem_cycle.wake_due(now_ms, living.settings)
+            {
+                if let Some(station) = wifi.as_mut() {
+                    match station.start().and_then(|()| station.connect()) {
+                        Ok(()) => {
+                            last_wifi_retry = now_ms;
+                            wake_wait_sync = true;
+                            state.record(now_ms, "WIFI", "modem woken for time re-sync");
+                        }
+                        Err(err) => {
+                            warn!("modem wake failed: {err:#}");
+                            modem_cycle.back_off(now_ms);
+                        }
+                    }
+                }
+            }
+            if !living.wifi_setup_active && modem_cycle.modem_on {
                 update_wifi(
                     &mut wifi,
                     &mut state,

@@ -14,10 +14,25 @@ use embedded_graphics::{
 
 const INK: BinaryColor = BinaryColor::Off;
 const PAPER: BinaryColor = BinaryColor::On;
+pub const CELL_SIZE: usize = 4;
 pub const LEGACY_GRID_WIDTH: usize = 100;
 pub const LEGACY_GRID_HEIGHT: usize = 62;
-pub const GRID_WIDTH: usize = 200;
-pub const GRID_HEIGHT: usize = 124;
+pub const GRID_WIDTH: usize = 100;
+pub const GRID_HEIGHT: usize = 62;
+/// Display field for Life mode: 400 px wide, py 26..274 (248 px tall).
+pub const FIELD_WIDTH_PX: usize = 400;
+pub const FIELD_HEIGHT_PX: usize = 248;
+pub const FIELD_TOP_PX: usize = 26;
+
+/// Grid dims for a cell size in px. 4 px is the default 100x62 field;
+/// 2 px and 8 px give denser/sparser fields in the same pixel area.
+pub fn grid_dims(cell_px: usize) -> (usize, usize) {
+    let cell = match cell_px {
+        2 | 4 | 8 => cell_px,
+        _ => CELL_SIZE,
+    };
+    (FIELD_WIDTH_PX / cell, FIELD_HEIGHT_PX / cell)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rule {
@@ -135,6 +150,8 @@ pub struct Settings {
     pub microphone: u8,
     pub linger: u8,
     pub tour: u8,
+    pub cell_size: u8,
+    pub wifi_sync: u8,
 }
 
 impl Default for Settings {
@@ -145,24 +162,54 @@ impl Default for Settings {
             microphone: 1,
             linger: 1,
             tour: 0,
+            cell_size: 4,
+            wifi_sync: 2,
         }
     }
 }
 
 impl Settings {
     pub fn interval_ms(self) -> u64 {
-        [500, 250, 125, 62][self.speed.min(3) as usize]
+        [1000, 500, 250, 125, 62][self.speed.min(4) as usize]
     }
     pub fn clock_ms(self) -> u64 {
         [3000, 5000, 8000][self.linger.min(2) as usize]
     }
+    /// Display cell size in px; only 2, 4 and 8 map onto the 400x248 field.
+    pub fn cell_px(self) -> usize {
+        match self.cell_size {
+            2 => 2,
+            8 => 8,
+            _ => 4,
+        }
+    }
+    /// Modem re-sync interval in ms. 0 (OFF) means the modem stays on.
+    /// Default 2 is the 2-hour cycle.
+    pub fn wifi_sync_ms(self) -> u64 {
+        match self.wifi_sync {
+            0 => 0,
+            1 => 30 * 60_000,
+            3 => 6 * 3_600_000,
+            _ => 2 * 3_600_000,
+        }
+    }
+    pub fn wifi_sync_label(self) -> &'static str {
+        ["OFF", "30 MIN", "2 HOURS", "6 HOURS"][self.wifi_sync.min(3) as usize]
+    }
     pub fn encode(self) -> u32 {
-        0xa2000000
+        let cell_idx = match self.cell_px() {
+            2 => 0,
+            8 => 2,
+            _ => 1,
+        };
+        0xa3000000
             | (self.rule as u32)
             | ((self.speed as u32) << 4)
             | ((self.microphone as u32) << 8)
             | ((self.linger as u32) << 12)
             | ((self.tour as u32) << 16)
+            | (cell_idx << 20)
+            | ((self.wifi_sync.min(3) as u32) << 22)
     }
     pub fn decode(value: u32) -> Self {
         let rule = value & 15;
@@ -171,8 +218,26 @@ impl Settings {
         let linger = (value >> 12) & 15;
         let version = value >> 24;
         let tour = (value >> 16) & 15;
+        if version == 0xa3 {
+            if speed > 4 || microphone > 3 || linger > 2 || tour > 3 {
+                return Self::default();
+            }
+            let cell = [2, 4, 8, 4][((value >> 20) & 3) as usize];
+            return Self {
+                rule: Rule::ALL[rule as usize],
+                speed: speed as u8,
+                microphone: microphone as u8,
+                linger: linger as u8,
+                tour: tour as u8,
+                cell_size: cell,
+                wifi_sync: ((value >> 22) & 3) as u8,
+            };
+        }
+        // Pre-grid blobs (0xa1/0xa2) predate cell size and modem cycling:
+        // they boot the 4 px default field with the 2-hour re-sync cycle.
+        let cell = (value >> 20) & 15;
         if ![0xa1, 0xa2].contains(&version)
-            || value & 0x00f00000 != 0
+            || cell != 0
             || speed > 3
             || microphone > 3
             || linger > 2
@@ -186,7 +251,51 @@ impl Settings {
             microphone: microphone as u8,
             linger: linger as u8,
             tour: tour as u8,
+            cell_size: 4,
+            wifi_sync: 2,
         }
+    }
+}
+
+/// Host-testable modem power policy for Wi-Fi cycling: after time sync the
+/// modem powers down and wakes on the menu-configured interval to re-sync.
+/// The firmware owns the actual stop/start calls; this tracks the state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModemCycle {
+    pub modem_on: bool,
+    pub down_at_ms: u64,
+}
+
+impl ModemCycle {
+    pub fn new() -> Self {
+        Self {
+            modem_on: true,
+            down_at_ms: 0,
+        }
+    }
+    /// Time (re)synced while the radio is otherwise idle. Returns true when
+    /// the caller should power the modem down now.
+    pub fn note_synced(&mut self, now_ms: u64, setting: Settings) -> bool {
+        if setting.wifi_sync == 0 || !self.modem_on {
+            return false;
+        }
+        self.modem_on = false;
+        self.down_at_ms = now_ms;
+        true
+    }
+    /// True when the modem should power up now: interval elapsed, or cycling
+    /// was switched OFF while down.
+    pub fn wake_due(&self, now_ms: u64, setting: Settings) -> bool {
+        if self.modem_on {
+            return false;
+        }
+        setting.wifi_sync == 0
+            || now_ms.saturating_sub(self.down_at_ms) >= setting.wifi_sync_ms()
+    }
+    /// Back the next wake-up off by a full interval after a failed start.
+    pub fn back_off(&mut self, now_ms: u64) {
+        self.modem_on = false;
+        self.down_at_ms = now_ms;
     }
 }
 
@@ -266,15 +375,28 @@ impl Automaton {
                 for &(x, y) in pattern {
                     self.set(self.width / 2 + x - 3, self.height / 2 + y - 2, 1);
                 }
-                if self.width >= GRID_WIDTH && self.height >= GRID_HEIGHT {
+                if self.width >= 40 && self.height >= 24 {
                     // Four distant, quiet soups give the recognizable core room
-                    // to evolve while putting the newly expanded field to use.
+                    // to evolve while putting the field to use. Rects scale
+                    // with the field: at 4 px cells they are the classic
+                    // (5,5),(60,5),(5,32),(60,32) 35x25 soups.
                     let density = (self.seed_density() * 3 / 4).max(20);
-                    for (left, top) in [(10, 10), (140, 10), (10, 80), (140, 80)] {
-                        for y in top..top + 25 {
-                            for x in left..left + 35 {
-                                let live = self.random() % 100 < density;
-                                self.set(x, y, u8::from(live));
+                    let qw = self.width * 35 / 100;
+                    let qh = self.height * 25 / 62;
+                    for (left, top) in [
+                        (self.width * 5 / 100, self.height * 5 / 62),
+                        (self.width * 60 / 100, self.height * 5 / 62),
+                        (self.width * 5 / 100, self.height * 32 / 62),
+                        (self.width * 60 / 100, self.height * 32 / 62),
+                    ] {
+                        for y in top..top + qh {
+                            for x in left..left + qw {
+                                if x < self.width && y < self.height {
+                                    let live = self.random() % 100 < density;
+                                    self.set(x, y, u8::from(live));
+                                } else {
+                                    let _ = self.random();
+                                }
                             }
                         }
                     }
@@ -465,6 +587,9 @@ pub struct LivingDisplay {
     last_tour: u64,
     last_step: u64,
     clock_until: u64,
+    pinned: bool,
+    pinned_clock: bool,
+    next_auto_clock: u64,
     voice_after: u64,
     settings_until: u64,
     audio_pending: bool,
@@ -473,7 +598,8 @@ pub struct LivingDisplay {
 impl LivingDisplay {
     pub fn new(settings: Settings, seed: u32) -> Self {
         let settings = Settings::decode(settings.encode());
-        let mut automaton = Automaton::empty(GRID_WIDTH, GRID_HEIGHT, settings.rule, seed);
+        let (w, h) = grid_dims(settings.cell_px());
+        let mut automaton = Automaton::empty(w, h, settings.rule, seed);
         automaton.reseed();
         Self {
             automaton,
@@ -495,26 +621,34 @@ impl LivingDisplay {
             last_tour: 0,
             last_step: 0,
             clock_until: 0,
+            pinned: false,
+            pinned_clock: false,
+            next_auto_clock: 5_000,
             voice_after: 0,
             settings_until: 0,
             audio_pending: false,
         }
     }
+    /// Current grid dims for the configured cell size.
+    pub fn dims(&self) -> (usize, usize) {
+        grid_dims(self.settings.cell_px())
+    }
     pub fn switch_rule(&mut self, rule: Rule) {
         if self.automaton.rule == rule {
             return;
         }
+        let (w, h) = self.dims();
         let index = self.automaton.rule as usize;
-        let next = self.parked[rule as usize].take().unwrap_or_else(|| {
-            let mut a = Automaton::empty(
-                GRID_WIDTH,
-                GRID_HEIGHT,
-                rule,
-                self.automaton.random ^ (rule as u32 + 1),
-            );
-            a.reseed();
-            a
-        });
+        // Parked worlds from another grid size cannot take over this one.
+        let next = self.parked[rule as usize]
+            .take()
+            .filter(|a| a.dimensions() == (w, h))
+            .unwrap_or_else(|| {
+                let mut a =
+                    Automaton::empty(w, h, rule, self.automaton.random ^ (rule as u32 + 1));
+                a.reseed();
+                a
+            });
         self.parked[index] = Some(core::mem::replace(&mut self.automaton, next));
         self.settings.rule = rule;
     }
@@ -537,9 +671,23 @@ impl LivingDisplay {
             self.parked[rule as usize].as_ref()
         }
     }
+    /// True while long-press has frozen the current mode (either direction).
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+    /// Automaton generations per second at the current pace setting.
+    pub fn pace_gens_per_sec(&self) -> u8 {
+        [1, 2, 4, 8, 16][self.settings.speed.min(4) as usize]
+    }
     pub fn surface(&self, now: u64) -> Surface {
         if self.wifi_setup_active && now < self.wifi_setup_until {
             Surface::WifiSetup
+        } else if self.pinned {
+            if self.pinned_clock {
+                Surface::Clock
+            } else {
+                Surface::Life
+            }
         } else if now < self.clock_until {
             Surface::Clock
         } else if now < self.settings_until {
@@ -551,6 +699,7 @@ impl LivingDisplay {
     pub fn show_clock(&mut self, now: u64) {
         self.settings_until = 0;
         self.clock_until = now.saturating_add(self.settings.clock_ms());
+        self.next_auto_clock = self.clock_until.saturating_add(5_000);
     }
     pub fn voice_time(&mut self, now: u64) -> bool {
         if self.wifi_setup_active
@@ -568,6 +717,7 @@ impl LivingDisplay {
         self.wifi_setup_active = true;
         self.wifi_setup_until = now.saturating_add(180_000);
         self.clock_until = 0;
+        self.pinned = false;
         self.wifi_name = ssid.into();
         self.wifi_password = password.into();
         self.wifi_address = address.into();
@@ -593,11 +743,28 @@ impl LivingDisplay {
         }
         match (event.button, event.gesture) {
             (Button::Key, Gesture::LongPress) => {
-                self.clock_until = 0;
-                self.settings_until = 0;
+                if self.surface(now) == Surface::Settings {
+                    self.clock_until = 0;
+                    self.pinned = false;
+                    self.settings_until = 0;
+                    self.next_auto_clock = now.saturating_add(5_000);
+                } else if self.pinned {
+                    // Unpin: fall back to whatever glance-or-Life the timers say.
+                    // clock_until is left alone so a live glance survives.
+                    self.pinned = false;
+                    self.next_auto_clock = now.saturating_add(5_000);
+                } else {
+                    // Freeze whichever mode is current: a pinned clock never
+                    // expires, a pinned automaton never auto-glances.
+                    self.settings_until = 0;
+                    self.pinned_clock = self.surface(now) == Surface::Clock;
+                    self.pinned = true;
+                }
             }
             (Button::Key, Gesture::Click) => {
-                if self.surface(now) != Surface::Life {
+                if self.pinned {
+                    // Pinned mode survives clicks; only long-press unpins.
+                } else if self.surface(now) != Surface::Life {
                     self.clock_until = 0;
                     self.settings_until = 0;
                 } else {
@@ -607,17 +774,19 @@ impl LivingDisplay {
             (Button::Boot, gesture) => {
                 let was_settings = self.surface(now) == Surface::Settings;
                 self.clock_until = 0;
+                self.pinned = false;
                 self.settings_until = now.saturating_add(20000);
+                self.next_auto_clock = self.settings_until.saturating_add(5_000);
                 if !was_settings {
                     self.selected = 0;
                 } else if gesture == Gesture::Click {
-                    self.selected = (self.selected + 1) % 8;
+                    self.selected = (self.selected + 1) % 10;
                 } else {
                     match self.selected {
                         0 => {
                             self.switch_rule(self.settings.rule.next());
                         }
-                        1 => self.settings.speed = (self.settings.speed + 1) % 4,
+                        1 => self.settings.speed = (self.settings.speed + 1) % 5,
                         2 => self.settings.microphone = (self.settings.microphone + 1) % 4,
                         3 => self.settings.linger = (self.settings.linger + 1) % 3,
                         4 => {
@@ -629,7 +798,33 @@ impl LivingDisplay {
                             self.learn_requested = true;
                             self.settings_until = now.saturating_add(20000);
                         }
-                        _ => self.wifi_setup_requested = true,
+                        7 => self.wifi_setup_requested = true,
+                        8 => {
+                            // Grid size: cycle 4 -> 8 -> 2 px cells. Stored
+                            // worlds have fixed dims, so reseed into the new
+                            // field and drop parked worlds from the old size.
+                            self.settings.cell_size = match self.settings.cell_px() {
+                                2 => 4,
+                                4 => 8,
+                                _ => 2,
+                            };
+                            let (w, h) = self.dims();
+                            self.parked = (0..16).map(|_| None).collect();
+                            let mut a = Automaton::empty(
+                                w,
+                                h,
+                                self.settings.rule,
+                                self.automaton.random ^ 0x9e37,
+                            );
+                            a.reseed();
+                            self.automaton = a;
+                            self.last_step = now;
+                        }
+                        _ => {
+                            // Modem re-sync interval: OFF -> 30 MIN -> 2 HOURS
+                            // -> 6 HOURS. Takes effect on the next cycle.
+                            self.settings.wifi_sync = (self.settings.wifi_sync + 1) % 4;
+                        }
                     }
                 }
             }
@@ -672,6 +867,13 @@ impl LivingDisplay {
             let volume = 1 + (self.mic_peak as usize / 4096).min(4);
             self.automaton.inject(influence * volume);
             self.audio_pending = false;
+        }
+        if !self.wifi_setup_active
+            && !self.pinned
+            && self.surface(now) == Surface::Life
+            && now >= self.next_auto_clock
+        {
+            self.show_clock(now);
         }
     }
 }
@@ -716,48 +918,97 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
     d.clear(PAPER)?;
     match app.surface(now) {
         Surface::Life => {
-            text(d, "LIVING", 12, 8, false)?;
-            text(d, app.settings.rule.name(), 72, 8, false)?;
-            text(d, &battery_label(&state.battery), 330, 8, false)?;
-            for y in 0..GRID_HEIGHT {
-                for x in 0..GRID_WIDTH {
+            let cell = app.settings.cell_px();
+            // Calm header in the clock view's voice: small 6x10 type, generous
+            // 12 px margins/gaps, baseline at y=12. No top hairline: the field
+            // starts at py=26, so the 4 px text-to-field gap is the divider.
+            text(d, "LIVING", 12, 12, false)?;
+            text(d, app.settings.rule.name(), 60, 12, false)?;
+            let clock = if state.clock.health == Health::Ok {
+                format!("{:02}:{:02}", state.clock.hour, state.clock.minute)
+            } else {
+                "--:--".into()
+            };
+            // Right-aligned block with an 8 px margin: time + zone + battery.
+            // Gaps are 12 px so the longest rule name still clears the clock.
+            let batt = battery_label(&state.battery);
+            let batt_x = 392 - batt.len() as i32 * 6;
+            let zone_x = batt_x - 12 - state.clock.zone.len() as i32 * 6;
+            let clock_x = zone_x - 12 - clock.len() as i32 * 6;
+            text(d, &clock, clock_x, 12, false)?;
+            text(d, state.clock.zone, zone_x, 12, false)?;
+            text(d, &batt, batt_x, 12, false)?;
+            if app.pinned {
+                Rectangle::new(Point::new(3, 10), Size::new(5, 5))
+                    .into_styled(PrimitiveStyle::with_fill(INK))
+                    .draw(d)?;
+            }
+            let (gw, gh) = app.automaton.dimensions();
+            for y in 0..gh {
+                for x in 0..gw {
+                    let px = (x * cell) as i32;
+                    let py = 26 + (y * cell) as i32;
                     match app.automaton.cell(x, y) {
                         1 => Rectangle::new(
-                            Point::new((x * 2) as i32, 26 + (y * 2) as i32),
-                            Size::new(2, 2),
+                            Point::new(px, py),
+                            Size::new(cell as u32, cell as u32),
                         )
                         .into_styled(PrimitiveStyle::with_fill(INK))
                         .draw(d)?,
-                        2 => {
-                            Pixel(Point::new((x * 2) as i32, 26 + (y * 2) as i32), INK).draw(d)?;
-                        }
+                        2 => Rectangle::new(
+                            Point::new(px + 1, py + 1),
+                            Size::new((cell as u32).saturating_sub(2).max(1), (cell as u32).saturating_sub(2).max(1)),
+                        )
+                        .into_styled(PrimitiveStyle::with_fill(INK))
+                        .draw(d)?,
                         _ => {}
                     }
                 }
             }
             rule_line(d, 280)?;
+            // Footer in the same small voice: GEN left, readings center,
+            // hint right-aligned to the 8 px margin. Baseline y=284 gives a
+            // 4 px gap off the hairline, matching the settings footer.
             text(
                 d,
                 &format!("GEN {:06}", app.automaton.generation),
                 12,
-                287,
+                284,
                 false,
             )?;
+            // Same readings as the clock surface; short fallback when the
+            // sensor is down so the footer never overflows.
+            let env = if state.environment.health == Health::Ok {
+                format!(
+                    "{}.{:01}C {}%",
+                    state.environment.temperature_centi_c / 100,
+                    state.environment.temperature_centi_c.unsigned_abs() / 10 % 10,
+                    state.environment.humidity_centi_pct / 100
+                )
+            } else {
+                "--.-C --%".into()
+            };
+            text(d, &env, 100, 284, false)?;
             text(
                 d,
                 if app.settings.microphone == 0 {
                     "MIC OFF"
                 } else {
-                    "SOUND -> LIFE"
+                    "SND>LIFE"
                 },
-                144,
-                287,
+                190,
+                284,
                 false,
             )?;
-            text(d, "BOOT: SETTINGS", 304, 287, false)?;
+            text(d, "BOOT: SETTINGS", 308, 284, false)?;
         }
         Surface::Clock => {
             text(d, "A MOMENT IN TIME", 12, 12, false)?;
+            if app.pinned {
+                Rectangle::new(Point::new(3, 10), Size::new(5, 5))
+                    .into_styled(PrimitiveStyle::with_fill(INK))
+                    .draw(d)?;
+            }
             text(d, state.clock.zone, 269, 12, false)?;
             text(d, &battery_label(&state.battery), 330, 12, false)?;
             rule_line(d, 34)?;
@@ -818,13 +1069,15 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
             rule_line(d, 40)?;
             let values = [
                 app.settings.rule.name().into(),
-                format!("{} GEN / SEC", [2, 4, 8, 16][app.settings.speed as usize]),
+                format!("{} GEN / SEC", [1, 2, 4, 8, 16][app.settings.speed as usize]),
                 ["OFF", "SUBTLE", "RESPONSIVE", "WILD"][app.settings.microphone as usize].into(),
                 format!("{} SECONDS", app.settings.clock_ms() / 1000),
                 ["OFF", "30 SECONDS", "2 MINUTES", "5 MINUTES"][app.settings.tour as usize].into(),
                 "HOLD TO RESEED".into(),
                 "HOLD THEN SAY TIME".into(),
                 "HOLD TO SET UP".into(),
+                format!("{} PX CELLS", app.settings.cell_px()),
+                app.settings.wifi_sync_label().into(),
             ];
             for (i, label) in [
                 "AUTOMATON",
@@ -835,20 +1088,22 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                 "NEW SEED",
                 "TEACH TIME",
                 "WI-FI SETUP",
+                "GRID SIZE",
+                "WI-FI SYNC",
             ]
             .iter()
             .enumerate()
             {
-                let y = 52 + i as i32 * 25;
+                let y = 45 + i as i32 * 21;
                 if i == app.selected {
-                    Rectangle::new(Point::new(10, y - 4), Size::new(380, 25))
+                    Rectangle::new(Point::new(10, y - 3), Size::new(380, 20))
                         .into_styled(PrimitiveStyle::with_stroke(INK, 1))
                         .draw(d)?;
-                    Rectangle::new(Point::new(10, y - 4), Size::new(4, 25))
+                    Rectangle::new(Point::new(10, y - 3), Size::new(4, 20))
                         .into_styled(PrimitiveStyle::with_fill(INK))
                         .draw(d)?;
                 }
-                text(d, label, 24, y + 3, false)?;
+                text(d, label, 24, y + 2, false)?;
                 text(d, &values[i], 191, y, values[i].len() <= 19)?;
             }
             rule_line(d, 256)?;
@@ -858,6 +1113,10 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
                     app.settings.rule.description()
                 } else if app.selected == 7 {
                     app.wifi_message
+                } else if app.selected == 8 {
+                    "Denser or sparser field; reseed"
+                } else if app.selected == 9 {
+                    "Modem sleeps between re-syncs"
                 } else {
                     app.sound_message
                 },

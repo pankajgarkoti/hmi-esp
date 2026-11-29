@@ -1,5 +1,5 @@
 use hmi_core::living::{
-    Automaton, LivingDisplay, Rule, Settings, Surface, GRID_HEIGHT, GRID_WIDTH,
+    Automaton, LivingDisplay, ModemCycle, Rule, Settings, Surface, GRID_HEIGHT, GRID_WIDTH,
 };
 use hmi_core::{Button, Gesture, InputEvent};
 
@@ -69,7 +69,8 @@ fn clock_overlay_expires_while_generations_continue() {
     for ms in (1125..=6000).step_by(125) {
         app.advance(ms);
     }
-    assert!(app.automaton.generation >= before + 20);
+    // Speed default 1 = 2 GEN/SEC (500 ms interval): 5 s of glance gives 10 gens.
+    assert!(app.automaton.generation >= before + 10);
     assert_eq!(app.surface(5999), Surface::Clock);
     assert_eq!(app.surface(6000), Surface::Life);
 }
@@ -79,7 +80,8 @@ fn settings_dont_pause_simulation_and_key_returns_to_life() {
     let mut app = LivingDisplay::new(Settings::default(), 7);
     app.input(event(Button::Boot, Gesture::Click), 0);
     assert_eq!(app.surface(0), Surface::Settings);
-    app.advance(250);
+    // Speed default 1 = 2 GEN/SEC, so one generation takes 500 ms.
+    app.advance(500);
     assert_eq!(app.automaton.generation, 1);
     app.input(event(Button::Boot, Gesture::LongPress), 126);
     assert_eq!(app.settings.rule, Rule::HighLife);
@@ -101,6 +103,8 @@ fn audio_randomness_is_replayable_and_disabled_injection_changes_no_cells() {
         c.advance(ms);
     }
     assert_eq!(a.automaton.cells(), b.automaton.cells());
+    // Same seed + same audio diverge from different audio: mic injection
+    // (SUBTLE by default) perturbs live cells, not just future randomness.
     assert_ne!(a.automaton.cells(), c.automaton.cells());
     let config = Settings {
         microphone: 0,
@@ -122,6 +126,8 @@ fn settings_roundtrip_and_corrupt_storage_is_rejected() {
         microphone: 2,
         linger: 2,
         tour: 0,
+        cell_size: 8,
+        wifi_sync: 3,
     };
     assert_eq!(Settings::decode(config.encode()), config);
     for bad in [0, u32::MAX, 0xa100ffff] {
@@ -253,6 +259,288 @@ fn wifi_setup_is_only_requested_from_settings_and_simulation_keeps_stepping() {
 }
 
 #[test]
+fn settings_hold_reseeds_current_world() {
+    let mut app = LivingDisplay::new(Settings::default(), 7);
+    for ms in (500..=2000).step_by(500) {
+        app.advance(ms);
+    }
+    assert!(app.automaton.generation > 0);
+    let before = app.automaton.cells().to_vec();
+    app.input(event(Button::Boot, Gesture::Click), 2000);
+    assert_eq!(app.surface(2000), Surface::Settings);
+    for i in 0..5 {
+        app.input(event(Button::Boot, Gesture::Click), 2010 + i * 10);
+    }
+    assert_eq!(app.selected, 5);
+    assert_eq!(app.surface(2060), Surface::Settings);
+    app.input(event(Button::Boot, Gesture::LongPress), 2060);
+    assert_eq!(app.automaton.generation, 0);
+    assert_ne!(app.automaton.cells(), before.as_slice());
+    assert_eq!(app.surface(2060), Surface::Settings);
+}
+
+#[test]
+fn long_press_pins_clock_against_expiry() {
+    let mut app = LivingDisplay::new(Settings::default(), 7);
+    app.input(event(Button::Key, Gesture::Click), 1000); // temporary glance
+    assert_eq!(app.surface(1000), Surface::Clock);
+    app.input(event(Button::Key, Gesture::LongPress), 2000); // pin the clock
+    assert_eq!(app.surface(2000), Surface::Clock);
+    // Pinned clock survives clock_ms expiry (glance was until 6000) and the
+    // auto-glance window.
+    for ms in [6000, 11000, 30000, 61000] {
+        app.advance(ms);
+        assert_eq!(app.surface(ms), Surface::Clock);
+    }
+    // Click does not unpin.
+    app.input(event(Button::Key, Gesture::Click), 61000);
+    assert_eq!(app.surface(61000), Surface::Clock);
+    // Long-press unpins; the glance died while pinned, so back to Life, and
+    // the 5 s auto-glance resumes.
+    app.input(event(Button::Key, Gesture::LongPress), 61001);
+    assert_eq!(app.surface(61001), Surface::Life);
+    app.advance(66001);
+    assert_eq!(app.surface(66001), Surface::Clock);
+}
+
+#[test]
+fn long_press_pins_automaton_against_auto_glance() {
+    let mut app = LivingDisplay::new(Settings::default(), 7);
+    app.input(event(Button::Key, Gesture::LongPress), 1000); // pin from Life
+    assert_eq!(app.surface(1000), Surface::Life);
+    // The 5 s auto-glance must never fire while the automaton is pinned.
+    for ms in [2000, 6000, 11000, 30000, 61000] {
+        app.advance(ms);
+        assert_eq!(app.surface(ms), Surface::Life);
+    }
+    // Click while pinned: no glance.
+    app.input(event(Button::Key, Gesture::Click), 61000);
+    assert_eq!(app.surface(61000), Surface::Life);
+    // Unpin: timer-driven behavior resumes, auto-glance 5 s later.
+    app.input(event(Button::Key, Gesture::LongPress), 61001);
+    assert_eq!(app.surface(61001), Surface::Life);
+    app.advance(66001);
+    assert_eq!(app.surface(66001), Surface::Clock);
+}
+
+#[test]
+fn unpin_falls_back_to_active_glance_or_life() {
+    let mut app = LivingDisplay::new(Settings::default(), 5);
+    assert!(app.voice_time(1000)); // glance until 6000
+    app.input(event(Button::Key, Gesture::LongPress), 2000); // pin
+    assert_eq!(app.surface(2000), Surface::Clock);
+    app.advance(30000); // pinned: glance timer cannot expire the surface
+    assert_eq!(app.surface(30000), Surface::Clock);
+    app.input(event(Button::Key, Gesture::LongPress), 30000); // unpin
+    assert_eq!(app.surface(30000), Surface::Life); // glance died while pinned
+    assert!(app.voice_time(31000)); // fresh glance until 36000
+    app.input(event(Button::Key, Gesture::LongPress), 32000); // pin
+    app.input(event(Button::Key, Gesture::LongPress), 33000); // unpin
+    assert_eq!(app.surface(33000), Surface::Clock); // live glance survived
+    assert_eq!(app.surface(36000), Surface::Life);
+}
+
+#[test]
+fn pace_menu_adds_one_gen_per_sec_slowest_first() {
+    // Default stays at 2 GEN/SEC (index 1); index 0 is the new 1/SEC pace.
+    assert_eq!(Settings::default().interval_ms(), 500);
+    assert_eq!(
+        Settings {
+            speed: 0,
+            ..Settings::default()
+        }
+        .interval_ms(),
+        1000
+    );
+    let mut app = LivingDisplay::new(
+        Settings {
+            speed: 0,
+            ..Settings::default()
+        },
+        7,
+    );
+    app.advance(999);
+    assert_eq!(app.automaton.generation, 0);
+    app.advance(1000);
+    assert_eq!(app.automaton.generation, 1);
+    let fast = Settings {
+        speed: 4,
+        ..Settings::default()
+    };
+    assert_eq!(fast.interval_ms(), 62);
+    assert_eq!(Settings::decode(fast.encode()), fast);
+    assert_eq!(
+        Settings::decode(
+            Settings {
+                speed: 5,
+                ..Settings::default()
+            }
+            .encode()
+        ),
+        Settings::default()
+    );
+}
+
+#[test]
+fn grid_size_menu_cycles_cells_and_reseeds() {
+    let mut app = LivingDisplay::new(Settings::default(), 7);
+    assert_eq!(app.dims(), (100, 62));
+    app.input(event(Button::Boot, Gesture::Click), 0);
+    for i in 0..8 {
+        app.input(event(Button::Boot, Gesture::Click), 10 + i as u64 * 10);
+    }
+    assert_eq!(app.selected, 8);
+    app.input(event(Button::Boot, Gesture::LongPress), 100);
+    assert_eq!(app.settings.cell_size, 8);
+    assert_eq!(app.dims(), (50, 31));
+    assert_eq!(app.automaton.dimensions(), (50, 31));
+    assert_eq!(app.automaton.generation, 0);
+    assert_eq!(app.surface(100), Surface::Settings);
+    // Rule switches match the new size; stale parked worlds are dropped.
+    app.switch_rule(Rule::Brain);
+    assert_eq!(app.automaton.dimensions(), (50, 31));
+    // 8 -> 2 -> 4 px cells.
+    app.input(event(Button::Boot, Gesture::LongPress), 200);
+    assert_eq!(app.settings.cell_size, 2);
+    assert_eq!(app.automaton.dimensions(), (200, 124));
+    assert!(app.automaton.population() > 0);
+    app.input(event(Button::Boot, Gesture::LongPress), 300);
+    assert_eq!(app.settings.cell_size, 4);
+    assert_eq!(app.automaton.dimensions(), (100, 62));
+    assert_eq!(app.automaton.generation, 0);
+}
+
+#[test]
+fn pin_indicator_draws_only_while_pinned() {
+    use embedded_graphics::{pixelcolor::BinaryColor, prelude::*};
+    struct Canvas {
+        pixels: Vec<BinaryColor>,
+    }
+    impl OriginDimensions for Canvas {
+        fn size(&self) -> Size {
+            Size::new(400, 300)
+        }
+    }
+    impl DrawTarget for Canvas {
+        type Color = BinaryColor;
+        type Error = core::convert::Infallible;
+        fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+        where
+            I: IntoIterator<Item = Pixel<Self::Color>>,
+        {
+            for Pixel(p, color) in pixels {
+                if (0..400).contains(&p.x) && (0..300).contains(&p.y) {
+                    self.pixels[p.y as usize * 400 + p.x as usize] = color;
+                }
+            }
+            Ok(())
+        }
+    }
+    fn dot(app: &LivingDisplay, now: u64) -> BinaryColor {
+        let mut canvas = Canvas {
+            pixels: vec![BinaryColor::On; 400 * 300],
+        };
+        hmi_core::living::render(
+            &mut canvas,
+            app,
+            &hmi_core::DashboardState::default(),
+            now,
+        )
+        .unwrap();
+        // Inside the 5x5 pin dot at (3,10); header text starts at x=12.
+        canvas.pixels[12 * 400 + 5]
+    }
+    let plain = LivingDisplay::new(Settings::default(), 7);
+    assert_eq!(dot(&plain, 1000), BinaryColor::On);
+    let mut pinned_life = LivingDisplay::new(Settings::default(), 7);
+    pinned_life.input(event(Button::Key, Gesture::LongPress), 1000);
+    assert_eq!(pinned_life.surface(1000), Surface::Life);
+    assert_eq!(dot(&pinned_life, 1000), BinaryColor::Off);
+    let mut glance = LivingDisplay::new(Settings::default(), 7);
+    glance.input(event(Button::Key, Gesture::Click), 1000);
+    assert_eq!(glance.surface(1000), Surface::Clock);
+    assert_eq!(dot(&glance, 1000), BinaryColor::On);
+    let mut pinned_clock = LivingDisplay::new(Settings::default(), 7);
+    pinned_clock.input(event(Button::Key, Gesture::Click), 1000);
+    pinned_clock.input(event(Button::Key, Gesture::LongPress), 1100);
+    assert_eq!(pinned_clock.surface(1100), Surface::Clock);
+    assert_eq!(dot(&pinned_clock, 1100), BinaryColor::Off);
+}
+
+#[test]
+fn settings_v3_adds_grid_and_sync_with_legacy_defaults() {
+    // A pre-grid, pre-sync 0xa2 blob boots the 4 px field + 2 h cycle.
+    let legacy = Settings {
+        rule: Rule::Maze,
+        speed: 3,
+        microphone: 2,
+        linger: 2,
+        tour: 1,
+        cell_size: 4,
+        wifi_sync: 2,
+    };
+    let raw = (legacy.encode() & 0x00ff_ffff) | (0xa2 << 24);
+    let back = Settings::decode(raw & !(0xf << 20));
+    assert_eq!((back.cell_size, back.wifi_sync), (4, 2));
+    assert_eq!((back.rule, back.speed, back.tour), (Rule::Maze, 3, 1));
+    // v0xa3 round-trips every field, including the new ones.
+    let full = Settings {
+        rule: Rule::Brain,
+        speed: 4,
+        microphone: 3,
+        linger: 2,
+        tour: 3,
+        cell_size: 2,
+        wifi_sync: 0,
+    };
+    assert_eq!(Settings::decode(full.encode()), full);
+    for bad in [0, u32::MAX, 0xa100ffff, 0xa3000000 | (5 << 4)] {
+        assert_eq!(Settings::decode(bad), Settings::default());
+    }
+}
+
+#[test]
+fn wifi_sync_menu_cycles_and_modem_policy_holds() {
+    assert_eq!(Settings::default().wifi_sync, 2);
+    assert_eq!(Settings::default().wifi_sync_ms(), 2 * 3_600_000);
+    assert_eq!(Settings::default().wifi_sync_label(), "2 HOURS");
+    let mut app = LivingDisplay::new(Settings::default(), 7);
+    app.input(event(Button::Boot, Gesture::Click), 0);
+    for i in 0..9 {
+        app.input(event(Button::Boot, Gesture::Click), 10 + i as u64 * 10);
+    }
+    assert_eq!(app.selected, 9);
+    app.input(event(Button::Boot, Gesture::LongPress), 100);
+    assert_eq!(app.settings.wifi_sync_label(), "6 HOURS");
+    app.input(event(Button::Boot, Gesture::LongPress), 200);
+    assert_eq!(app.settings.wifi_sync_label(), "OFF");
+    app.input(event(Button::Boot, Gesture::LongPress), 300);
+    assert_eq!(app.settings.wifi_sync_label(), "30 MIN");
+    app.input(event(Button::Boot, Gesture::LongPress), 400);
+    assert_eq!(app.settings.wifi_sync_label(), "2 HOURS");
+    // Modem policy: OFF never powers down; timed sync powers down once.
+    let mut modem = ModemCycle::new();
+    assert!(modem.modem_on);
+    let off = Settings {
+        wifi_sync: 0,
+        ..Settings::default()
+    };
+    assert!(!modem.note_synced(1000, off));
+    assert!(modem.modem_on);
+    let cfg = Settings::default();
+    assert!(modem.note_synced(2000, cfg));
+    assert!(!modem.modem_on);
+    assert!(!modem.wake_due(2000 + 3_600_000, cfg));
+    assert!(modem.wake_due(2000 + 2 * 3_600_000, cfg));
+    // Switching to OFF while down wakes immediately.
+    assert!(modem.wake_due(2001, off));
+    // A failed start backs the next wake off a full interval.
+    modem.back_off(5000);
+    assert!(!modem.wake_due(5000 + 3_600_000, cfg));
+    assert!(modem.wake_due(5000 + 2 * 3_600_000, cfg));
+}
+
+#[test]
 fn battery_label_shows_real_percentage_or_unavailable() {
     use hmi_core::{BatteryTelemetry, Health};
     let mut battery = BatteryTelemetry::default();
@@ -287,7 +575,8 @@ fn a_sound_cue_cannot_interrupt_settings_navigation() {
 
 #[test]
 fn expands_legacy_worlds_without_losing_their_cells_or_generation() {
-    assert_eq!((GRID_WIDTH, GRID_HEIGHT), (200, 124));
+    // New intended defaults: CELL_SIZE=4 grid is 100x62 (legacy and grid coincide).
+    assert_eq!((GRID_WIDTH, GRID_HEIGHT), (100, 62));
     for rule in Rule::ALL {
         let mut legacy = Automaton::empty(100, 62, rule, 17);
         legacy.generation = 4_321;
@@ -308,17 +597,18 @@ fn expands_legacy_worlds_without_losing_their_cells_or_generation() {
             "{}",
             rule.name()
         );
-        assert_eq!(app.automaton.dimensions(), (200, 124));
+        assert_eq!(app.automaton.dimensions(), (100, 62));
         assert_eq!(app.automaton.generation, 4_321);
-        assert_eq!(app.automaton.cell(50, 31), 1);
+        assert_eq!(app.automaton.cell(0, 0), 1);
         assert_eq!(
-            app.automaton.cell(149, 92),
+            app.automaton.cell(99, 61),
             if rule == Rule::Brain { 2 } else { 1 }
         );
-        assert_eq!(app.automaton.cell(97, 58), 1);
-        assert!(
-            app.automaton.population() > legacy.population(),
-            "the newly available area should be alive too"
+        assert_eq!(app.automaton.cell(47, 27), 1);
+        assert_eq!(
+            app.automaton.population(),
+            legacy.population(),
+            "same-size grid restores cells exactly"
         );
         let migrated = app.automaton.snapshot();
         assert_eq!(Automaton::restore(&migrated).unwrap().snapshot(), migrated);
@@ -326,8 +616,7 @@ fn expands_legacy_worlds_without_losing_their_cells_or_generation() {
 }
 
 #[test]
-fn landscape_renders_the_far_corner_of_the_expanded_world() {
-    use embedded_graphics::{pixelcolor::BinaryColor, prelude::*};
+fn landscape_renders_the_far_corner_of_the_expanded_world() {    use embedded_graphics::{pixelcolor::BinaryColor, prelude::*};
     struct Canvas {
         pixels: Vec<BinaryColor>,
     }
@@ -352,13 +641,14 @@ fn landscape_renders_the_far_corner_of_the_expanded_world() {
         }
     }
     let mut app = LivingDisplay::new(Settings::default(), 42);
-    app.automaton.set(199, 123, 1);
+    // CELL_SIZE=4 grid: far corner (99,61) covers pixels x 396..=399, y 270..=273.
+    app.automaton.set(99, 61, 1);
     let mut canvas = Canvas {
         pixels: vec![BinaryColor::On; 400 * 300],
     };
     hmi_core::living::render(&mut canvas, &app, &hmi_core::DashboardState::default(), 0).unwrap();
-    for y in [272, 273] {
-        for x in [398, 399] {
+    for y in [270, 271, 272, 273] {
+        for x in [396, 397, 398, 399] {
             assert_eq!(canvas.pixels[y * 400 + x], BinaryColor::Off);
         }
     }
@@ -370,11 +660,12 @@ fn sparse_methuselah_seed_also_uses_the_new_outer_territory() {
     let mut a = Automaton::empty(GRID_WIDTH, GRID_HEIGHT, Rule::Life, 42);
     a.reseed();
     assert_eq!(a.cell(GRID_WIDTH / 2 - 2, GRID_HEIGHT / 2 - 2), 1);
+    // Soups for the 100x62 CELL_SIZE=4 field live at (5,5),(60,5),(5,32),(60,32).
     let quadrants = [
-        (10..45, 10..35),
-        (140..175, 10..35),
-        (10..45, 80..110),
-        (140..175, 80..110),
+        (5..40, 5..30),
+        (60..95, 5..30),
+        (5..40, 32..57),
+        (60..95, 32..57),
     ];
     for (xs, ys) in quadrants {
         assert!(

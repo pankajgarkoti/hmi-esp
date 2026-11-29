@@ -963,6 +963,10 @@ pub fn render<D: DrawTarget<Color = BinaryColor> + OriginDimensions>(
             text(d, &clock, clock_x, 12, false)?;
             text(d, state.clock.zone, zone_x, 12, false)?;
             text(d, &batt, batt_x, 12, false)?;
+            // Clock view has a rule under its header; give Life the same
+            // separator. y=24 sits just below the 6x10 text (12..22) and
+            // above the field start at py=26.
+            rule_line(d, 24)?;
             if app.pinned {
                 Rectangle::new(Point::new(3, 10), Size::new(5, 5))
                     .into_styled(PrimitiveStyle::with_fill(INK))

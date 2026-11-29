@@ -356,7 +356,10 @@ static void scan_aggregate_once(void)
     if (n > 64) {
         n = 64; /* bounded stack array below */
     }
-    wifi_ap_record_t recs[64];
+    /* Static, not stack: 64 wifi_ap_record_t entries exceed the scan task's
+     * stack and corrupt FreeRTOS queues (seen as xQueueSemaphoreTake asserts
+     * and boot loops). Bounded size, single task owns it. */
+    static wifi_ap_record_t recs[64];
     uint16_t got = n;
     if (esp_wifi_scan_get_ap_records(&got, recs) != ESP_OK) {
         return;
@@ -428,7 +431,7 @@ int hmi_radio_start(const hmi_radio_vlf_config_t *vlf_cfg,
         return -1;
     }
     xTaskCreatePinnedToCore(scan_task_main, "hmi_radio_scan",
-                            3072, NULL, 4, &s_scan_task, 1);
+                            8192, NULL, 4, &s_scan_task, 1);
     ESP_LOGI(TAG, "started (ADC1_CH1 GPIO2, scan agg channels 1-13)");
     return 0;
 }

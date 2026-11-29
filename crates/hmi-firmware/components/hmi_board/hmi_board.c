@@ -92,6 +92,11 @@ static void IRAM_ATTR te_rising_isr(void *argument)
 // enclosure, where PCB heat makes the raw temperature read about 4 C high.
 static const int32_t SHTC3_BOARD_HEAT_OFFSET_CENTI_C = 400;
 
+void *hmi_board_adc_handle(void)
+{
+    return s_adc;
+}
+
 static uint8_t shtc3_crc(const uint8_t *data, size_t len)
 {
     uint8_t crc = 0xff;

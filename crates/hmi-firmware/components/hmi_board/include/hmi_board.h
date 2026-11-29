@@ -18,6 +18,8 @@ enum {
 uint32_t hmi_board_init(void);
 int hmi_board_env_read(int32_t *temperature_centi_c, uint32_t *humidity_centi_pct);
 int hmi_board_battery_read(uint32_t *millivolts, uint16_t *raw);
+/* Shared ADC1 unit (battery channel 3 already configured). */
+void *hmi_board_adc_handle(void);
 int hmi_board_audio_read(int16_t *samples, size_t sample_count);
 int hmi_board_audio_write(const int16_t *samples, size_t sample_count);
 int hmi_board_audio_set_volume(uint8_t percent);

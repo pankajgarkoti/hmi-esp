@@ -291,12 +291,20 @@ static void vlf_bridge_cb(uint64_t ts_ms, float peak, void *ctx)
 static void vlf_task_main(void *arg)
 {
     (void)arg;
-    adc_oneshot_unit_handle_t adc = NULL;
-    adc_oneshot_unit_init_cfg_t ucfg = { .unit_id = HMI_RADIO_ADC_UNIT };
-    if (adc_oneshot_new_unit(&ucfg, &adc) != ESP_OK) {
-        ESP_LOGE(TAG, "adc unit init failed");
-        vTaskDelete(NULL);
-        return;
+    /* hmi_board already owns ADC1 for the battery. Reuse that unit; creating
+     * a second one fails and leaves the long-wire detector dead. */
+    extern void *hmi_board_adc_handle(void);
+    bool own_adc = false;
+    adc_oneshot_unit_handle_t adc =
+        (adc_oneshot_unit_handle_t)hmi_board_adc_handle();
+    if (!adc) {
+        adc_oneshot_unit_init_cfg_t ucfg = { .unit_id = HMI_RADIO_ADC_UNIT };
+        if (adc_oneshot_new_unit(&ucfg, &adc) != ESP_OK) {
+            ESP_LOGE(TAG, "adc unit init failed");
+            vTaskDelete(NULL);
+            return;
+        }
+        own_adc = true;
     }
     adc_oneshot_chan_cfg_t ccfg = {
         .atten = ADC_ATTEN_DB_12,
@@ -304,7 +312,7 @@ static void vlf_task_main(void *arg)
     };
     if (adc_oneshot_config_channel(adc, HMI_RADIO_ADC_CHAN, &ccfg) != ESP_OK) {
         ESP_LOGE(TAG, "adc channel config failed");
-        adc_oneshot_del_unit(adc);
+        if (own_adc) adc_oneshot_del_unit(adc);
         vTaskDelete(NULL);
         return;
     }
@@ -334,7 +342,7 @@ static void vlf_task_main(void *arg)
             (void)decim;
         }
     }
-    adc_oneshot_del_unit(adc);
+    if (own_adc) adc_oneshot_del_unit(adc);
     vTaskDelete(NULL);
 }
 

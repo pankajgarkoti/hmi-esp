@@ -740,7 +740,9 @@ mod firmware {
             if now_ms.saturating_sub(last_radio) >= 500 {
                 last_radio = now_ms;
                 unsafe {
-                    hmi_radio_scan_enable(radio_active);
+                    hmi_radio_scan_enable(
+                        radio_active && state.wifi.health == Health::Ok,
+                    );
                     let mut raw: HmiRadioSnapshot = core::mem::zeroed();
                     if hmi_radio_ring_latest(&mut raw) {
                         let mut ch = [(0u8, -127i8); 14];
@@ -770,15 +772,25 @@ mod firmware {
                 last_storage = now_ms;
                 sample_storage(&mut state, now_ms);
             }
-            if radio_active && !modem_cycle.modem_on && !living.wifi_setup_active {
+            if radio_active
+                && !modem_cycle.modem_on
+                && !living.wifi_setup_active
+                && now_ms.saturating_sub(last_wifi_retry) >= 2_000
+            {
+                // Rate-limit: hammering esp_wifi_connect() while the STA is
+                // reconnecting asserts inside the Wi-Fi driver.
+                last_wifi_retry = now_ms;
+                modem_cycle.modem_on = true;
                 if let Some(station) = wifi.as_mut() {
                     match station.start().and_then(|()| station.connect()) {
                         Ok(()) => {
-                            last_wifi_retry = now_ms;
                             wake_wait_sync = true;
                             state.record(now_ms, "WIFI", "modem woken for radio view");
                         }
-                        Err(err) => warn!("radio modem wake failed: {err:#}"),
+                        Err(err) => {
+                            warn!("radio modem wake failed: {err:#}");
+                            modem_cycle.back_off(now_ms);
+                        }
                     }
                 }
             }
